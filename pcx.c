@@ -145,6 +145,8 @@ static int verbose = 1;
 static int g_backend = 0;
 static char g_libc_path[PATH_MAX];
 static char g_write_path[PATH_MAX];
+static volatile sig_atomic_t g_stop = 0;
+static int g_hook_active = 0;
 static char g_backup_path[PATH_MAX] = PCX_DEFAULT_BACKUP;
 
 static void die(const char *msg) { fprintf(stderr, "[-] %s: %s\n", msg, strerror(errno)); exit(1); }
@@ -1156,8 +1158,10 @@ static void handle_console_line(char *line, const char *libc_opt, const char *ba
         if (*cmd) send_to_targets(cmd);
         else fprintf(stderr, "usage: exec <cmd>\n");
     } else if (strcmp(line, "unhook") == 0) {
-        if (do_restore(libc_opt, backend_opt, 0) == 0)
+        if (do_restore(libc_opt, backend_opt, 0) == 0) {
+            g_hook_active = 0;
             fprintf(stderr, "[*] unhook done: read() prologue restored, cave zeroed\n");
+        }
     } else if (strcmp(line, "quit") == 0 || strcmp(line, "exit") == 0) {
         *do_quit = 1;
     } else if (strcmp(line, "help") == 0 || strcmp(line, "?") == 0) {
@@ -1174,6 +1178,12 @@ static void handle_console_line(char *line, const char *libc_opt, const char *ba
 }
 
 static int g_prompt_shown = 0;
+
+static void on_stop_signal(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+}
 
 /* Async session output must not be glued onto the end of "pcx> " */
 static void prompt_interrupt(void)
@@ -1207,7 +1217,14 @@ static int run_manager(int lfd, int max_sess, const char *libc_opt, const char *
            prompt so lines do not get interleaved with repeated prompts. */
         struct timeval tv = { 0, 50000 };
         int r = select(maxfd + 1, &rfds, NULL, NULL, want_prompt ? &tv : NULL);
-        if (r < 0) { if (errno == EINTR) continue; perror("select"); break; }
+        if (r < 0) {
+            if (errno == EINTR) {
+                if (g_stop) break;
+                continue;
+            }
+            perror("select");
+            break;
+        }
         if (r == 0) {
             if (want_prompt) {
                 fprintf(stderr, "pcx> ");
@@ -1314,6 +1331,18 @@ static int run_manager(int lfd, int max_sess, const char *libc_opt, const char *
                     need_prompt = 1;
                 }
             }
+        }
+    }
+    /* quit/exit/EOF/Ctrl+C: always try to put the shared libc back */
+    if (g_hook_active) {
+        signal(SIGINT, SIG_IGN);
+        signal(SIGTERM, SIG_IGN);
+        fprintf(stderr, "[*] auto-restore before exit...\n");
+        if (do_restore(libc_opt, backend_opt, 0) == 0) {
+            g_hook_active = 0;
+            fprintf(stderr, "[*] hook removed; libc restored\n");
+        } else {
+            fprintf(stderr, "[-] auto-restore failed; run 'pcx restore' (or 'pcx restore --clean <clean-libc>')\n");
         }
     }
     for (int i = 0; i < g_nsess; i++) close(g_sess[i].fd);
@@ -1450,6 +1479,9 @@ static int cmd_inject(int argc, char **argv)
     }
     if (max_sess < 1) max_sess = 1;
     if (max_sess > PCX_MAX_SESS) max_sess = PCX_MAX_SESS;
+    g_stop = 0;
+    signal(SIGINT, on_stop_signal);
+    signal(SIGTERM, on_stop_signal);
 
     if (resolve_libc(libc_opt, g_libc_path, sizeof(g_libc_path)) < 0) return 1;
     struct layout L;
@@ -1546,8 +1578,9 @@ static int cmd_inject(int argc, char **argv)
         return 1;
     }
     close(L.fd);
-    fprintf(stderr, "[+] hook active. Waiting for sibling containers (Ctrl-C / 'quit' to stop).\n");
-    return run_manager(lfd, max_sess, libc_opt, NULL);
+    g_hook_active = 1;
+    fprintf(stderr, "[+] hook active. Waiting for sibling containers (Ctrl-C / 'quit' restores libc automatically).\n");
+    return run_manager(lfd, max_sess, libc_opt, backend_name(g_backend));
 }
 
 /* ------------------------------------------------------------------ */
