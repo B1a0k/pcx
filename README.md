@@ -102,7 +102,7 @@ quit                 退出（退出前自动还原 read() 代码）
 | fedora:42 | — | 不支持：libc text cave 只有 208 字节，放不下 364 字节 hook（需要 ld.so 第二段方案） |
 | alpine:3.20 | musl | 不支持：没有 glibc / `libc.so.6` |
 
-所有 probe/inject OK 的镜像都验证了：注入后同层容器自动回连、`quit` 自动还原、还原后 `probe` 重新 OK。测试镜像均已清理，没有改动宿主机上的正常容器。
+所有 probe/inject OK 的镜像都验证了：注入后同层容器自动回连、`quit` 自动还原、还原后 `probe` 重新 OK。
 
 ## 已验证环境
 
