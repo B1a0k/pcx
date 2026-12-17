@@ -94,6 +94,7 @@ quit                 退出（退出前自动还原 read() 代码）
 | ubuntu:24.04 | 2.39 | probe / inject OK |
 | debian:12 (bookworm) | 2.36 | probe / inject OK |
 | debian:13 (trixie) | 2.41 | probe / inject OK |
+| centos:6 | 2.12 | probe / inject OK |
 | centos:7 | 2.17 | probe / inject OK |
 | rockylinux:9 | 2.34 | probe / inject OK |
 | fedora:43 | 2.43 风格 prologue | probe / inject OK |
