@@ -1127,7 +1127,9 @@ static int run_manager(int lfd, int max_sess, const char *libc_opt, const char *
     int do_quit = 0;
     while (!do_quit) {
         if (watch_stdin && need_prompt) {
-            fprintf(stderr, "pcx> ");
+            /* End the prompt with a newline: piped / agent-shell transports
+             * often flush line-wise, otherwise the prompt stalls until Enter. */
+            fprintf(stderr, "pcx> \n");
             fflush(stderr);
             need_prompt = 0;
         }
