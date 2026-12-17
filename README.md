@@ -79,10 +79,10 @@ dirtyfrag 后端单独用干净镜像层测过：攻击容器 `--security-opt se
 
 ## 致谢
 
-- `read()` hook 思路和 prologue 模拟参考 `sgkdev/page_inject`
-- `dirtyfrag_write4.c/.h` 取自 `kinokopio/pagecache-escape`（MIT），基于 `0xBlackash/CVE-2026-43284` 参考实现
-- CVE-2026-43284 / CVE-2026-43500 原始分析与 PoC：`V4bel/dirtyfrag`
-- CVE-2026-31431：Copy Fail (copy.fail)
-- CVE-2026-145930：Dirty Wrap (agus.red/DirtyWrap)
+- `read()` hook 思路和 prologue 模拟参考 [sgkdev/page_inject](https://github.com/sgkdev/page_inject)
+- `dirtyfrag_write4.c/.h` 取自 [kinokopio/pagecache-escape](https://github.com/kinokopio/pagecache-escape)（MIT），基于 [0xBlackash/CVE-2026-43284](https://github.com/0xBlackash/CVE-2026-43284) 参考实现
+- CVE-2026-43284 / CVE-2026-43500 原始分析与 PoC：[V4bel/dirtyfrag](https://github.com/V4bel/dirtyfrag)
+- CVE-2026-31431：Copy Fail（[copy.fail](https://copy.fail/)）
+- CVE-2026-145930：Dirty Wrap（[agus.red/DirtyWrap](https://agus.red/DirtyWrap)，代码 [AgusNicco/DirtyWrap](https://github.com/AgusNicco/DirtyWrap)）
 
 仅限在授权环境中使用。
