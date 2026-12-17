@@ -8,11 +8,11 @@
 
 `./pcx probe` 只读检查当前容器的 libc：`read()` 入口长什么样、cave 空间够不够、几个写漏洞在宿主机上哪个能用。不写任何东西。
 
-![probe](images/probe.png?v=2)
+![probe](images/probe.png?v=3)
 
 注入后同层容器自动回连。`list` 查看已上线的容器（hostname 和 IP），`target` 选一个，`exec` 在它里面执行命令：
 
-![sessions](images/sessions.png)
+![sessions](images/sessions.png?v=2)
 
 管理端会自动读取每个会话的 Uid 和 CapEff，特权容器在日志和 list 里用红色 [PRIVILEGED] 标出：
 
