@@ -934,10 +934,68 @@ static void send_to_targets(const char *cmd)
     }
 }
 
+static void handle_console_line(char *line, const char *libc_opt, const char *backend_opt, int *do_quit)
+{
+    while (*line == ' ' || *line == '\t') line++;
+    size_t len = strlen(line);
+    while (len && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t'))
+        line[--len] = 0;
+    if (!*line)
+        return;
+
+    if (strcmp(line, "list") == 0) {
+        log_session_list();
+    } else if (strncmp(line, "target", 6) == 0 && (line[6] == ' ' || line[6] == '\t' || line[6] == 0)) {
+        char *arg = line + 6;
+        while (*arg == ' ' || *arg == '\t') arg++;
+        if (strncmp(arg, "all", 3) == 0 || !*arg) {
+            g_target = -1;
+            fprintf(stderr, "[*] target=all\n");
+        } else {
+            int idx = atoi(arg) - 1;
+            if (idx >= 0 && idx < g_nsess) {
+                g_target = idx;
+                fprintf(stderr, "[*] target=[%d] %s\n", idx + 1, g_sess[idx].label);
+            } else {
+                fprintf(stderr, "[-] no such session\n");
+            }
+        }
+    } else if (strncmp(line, "exec ", 5) == 0) {
+        char *cmd = line + 5;
+        while (*cmd == ' ' || *cmd == '\t') cmd++;
+        if (*cmd) send_to_targets(cmd);
+        else fprintf(stderr, "usage: exec <cmd>\n");
+    } else if (strcmp(line, "unhook") == 0) {
+        if (do_restore(libc_opt, backend_opt, 0) == 0)
+            fprintf(stderr, "[*] unhook done: read() prologue restored, cave zeroed\n");
+    } else if (strcmp(line, "quit") == 0 || strcmp(line, "exit") == 0) {
+        *do_quit = 1;
+    } else if (strcmp(line, "help") == 0 || strcmp(line, "?") == 0) {
+        fprintf(stderr,
+                "commands:\n"
+                "  list                  list connected containers\n"
+                "  target <n|all>        select session / all sessions\n"
+                "  exec <cmd>            run a shell command on target\n"
+                "  unhook                restore read() prologue, zero cave\n"
+                "  quit                  exit\n");
+    } else {
+        fprintf(stderr, "[-] unknown command: %s (try: help)\n", line);
+    }
+}
+
 static int run_manager(int lfd, int max_sess, const char *libc_opt, const char *backend_opt)
 {
     int watch_stdin = 1;
-    for (;;) {
+    char inbuf[8192];
+    size_t inlen = 0;
+    int need_prompt = 1;
+    int do_quit = 0;
+    while (!do_quit) {
+        if (watch_stdin && need_prompt) {
+            fprintf(stderr, "pcx> ");
+            fflush(stderr);
+            need_prompt = 0;
+        }
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(lfd, &rfds);
@@ -1007,32 +1065,30 @@ static int run_manager(int lfd, int max_sess, const char *libc_opt, const char *
         }
 
         if (watch_stdin && FD_ISSET(0, &rfds)) {
-            char line[512];
-            if (!fgets(line, sizeof(line), stdin)) {
+            if (inlen >= sizeof(inbuf) - 1)
+                inlen = 0;
+            ssize_t n = read(0, inbuf + inlen, sizeof(inbuf) - 1 - inlen);
+            if (n <= 0) {
                 watch_stdin = 0;
             } else {
-                char *nl = strchr(line, '\n'); if (nl) *nl = 0;
-                if (strncmp(line, "list", 4) == 0) {
-                    log_session_list();
-                } else if (strncmp(line, "target", 6) == 0) {
-                    char *arg = line + 6; while (*arg == ' ') arg++;
-                    if (strncmp(arg, "all", 3) == 0 || !*arg) { g_target = -1; fprintf(stderr, "[*] target=all\n"); }
-                    else {
-                        int idx = atoi(arg) - 1;
-                        if (idx >= 0 && idx < g_nsess) { g_target = idx; fprintf(stderr, "[*] target=[%d] %s\n", idx + 1, g_sess[idx].label); }
-                        else fprintf(stderr, "[-] no such session\n");
-                    }
-                } else if (strncmp(line, "exec ", 5) == 0) {
-                    send_to_targets(line + 5);
-                } else if (strcmp(line, "unhook") == 0) {
-                    if (do_restore(libc_opt, backend_opt, 0) == 0)
-                        fprintf(stderr, "[*] unhook done: read() prologue restored, cave zeroed\n");
-                } else if (strcmp(line, "quit") == 0 || strcmp(line, "exit") == 0) {
-                    break;
-                } else if (strcmp(line, "help") == 0 || line[0] == 0) {
-                    fprintf(stderr, "commands: list | target <n|all> | exec <cmd> | unhook | quit\n");
-                } else {
-                    fprintf(stderr, "[-] unknown command (try: list, target, exec, unhook, quit)\n");
+                inlen += (size_t)n;
+                inbuf[inlen] = 0;
+                char *p = inbuf;
+                char *end = inbuf + inlen;
+                while (p < end && !do_quit) {
+                    char *nl = memchr(p, '\n', (size_t)(end - p));
+                    if (!nl) break;
+                    *nl = 0;
+                    handle_console_line(p, libc_opt, backend_opt, &do_quit);
+                    p = nl + 1;
+                }
+                if (!do_quit) {
+                    size_t rem = inlen - (size_t)(p - inbuf);
+                    memmove(inbuf, p, rem);
+                    inlen = rem;
+                    if (inlen >= sizeof(inbuf) - 1)
+                        inlen = 0;
+                    need_prompt = 1;
                 }
             }
         }
