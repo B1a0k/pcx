@@ -47,8 +47,10 @@ list                 列出已回连的容器
 target <n|all>       切换目标
 exec <cmd>           发命令
 unhook               恢复原始 read() 代码、清零 cave
-quit                 退出
+quit                 退出（退出前自动还原 read() 代码）
 ```
+
+`quit` / `exit`、Ctrl+C（SIGINT）和 SIGTERM 都会在退出前自动 `restore` 并删除备份；也可以先用 `unhook` 提前还原。
 
 ## 文件
 
