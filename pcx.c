@@ -1684,7 +1684,7 @@ static void probe_environment(void)
     int kman = (access("/etc/kubernetes/manifests", F_OK) == 0);
     int kadmin = (access("/etc/kubernetes/admin.conf", R_OK) == 0);
     if (kubelet || kconf || kvar || kman || kadmin) {
-        printf("environment          : %s[NODE]%s kubernetes node%s [", C_BOLD, C_YELLOW,
+        printf("environment          : %s%s[NODE]%s kubernetes node%s [", C_BOLD, C_YELLOW, C_RESET,
                (kman || kadmin) ? " (control-plane)" : "");
         int first = 1;
         if (kubelet) { printf("kubelet"); first = 0; }
