@@ -65,7 +65,7 @@ quit                 退出（退出前自动还原 read() 代码）
 
 `--lhost` 不指定时自动探测当前容器/pod 的 IPv4（优先 `eth*` 等网卡），`--lport` 不指定时自动绑定一个空闲端口，日志里会打印实际使用的 `lhost`/`lport`；也可以显式指定。
 
-- `pcx probe` 会识别当前环境：在 K8s pod 里显示 `environment : kubernetes pod (namespace=... serviceaccount=present apiserver=...)` 并列出存在的 DaemonSet 目标；在 K8s 节点上（检测 kubelet / kubelet.conf / /var/lib/kubelet/config.yaml / static-pod manifests / admin.conf）显示 `kubernetes node`（控制面节点带 `(control-plane)`）并列出节点上的目标；普通容器/主机显示 `not kubernetes`。
+- `pcx probe` 会识别当前环境：在 K8s pod 里显示 `environment : kubernetes pod (namespace=... serviceaccount=present apiserver=...)` 并列出存在的 DaemonSet 目标；在 K8s 节点上（检测 kubelet / kubelet.conf / /var/lib/kubelet/config.yaml / static-pod manifests / admin.conf）显示 `kubernetes node`（控制面节点带 `(control-plane)`）并列出节点上的目标；普通容器/主机显示 `not kubernetes`。输出行用 `[POD]` / `[NODE]` / `[NONE]` 标签标明当前角色。
 - 默认目标：`/usr/sbin/ipset`、`/usr/sbin/nft`、`/usr/sbin/xtables-legacy-multi`、`/usr/sbin/xtables-nft-multi`（kube-proxy 按 ipvs / iptables 模式调用）；`--target` 可指定特权 DaemonSet 会执行的其他 ELF 二进制，可重复。
 - 做法是把目标 ELF 入口点前 247 字节改成反弹 shell stub（连接 `--lhost:--lport` 并发送 hostname 标签），特权 DaemonSet 下一次执行该二进制时以它的权限运行并连回；管理端照常显示会话和 `[PRIVILEGED]` 标记，支持 `list` / `target` / `exec` / `unhook`。
 - 三个写后端都可用，不依赖 AF_ALG（原项目用 Copy Fail，本机 algif_aead 被禁时可以走 dirtywrap / dirtyfrag）。
