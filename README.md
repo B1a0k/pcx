@@ -63,6 +63,7 @@ quit                 退出（退出前自动还原 read() 代码）
 ./pcx k8s --restore
 ```
 
+- `pcx probe` 会识别当前环境：在 K8s pod 里显示 `environment : kubernetes pod (namespace=... serviceaccount=present apiserver=...)` 并列出存在的 DaemonSet 目标，非 K8s 容器显示 `not kubernetes`。
 - 默认目标：`/usr/sbin/ipset`、`/usr/sbin/nft`、`/usr/sbin/xtables-legacy-multi`、`/usr/sbin/xtables-nft-multi`（kube-proxy 按 ipvs / iptables 模式调用）；`--target` 可指定特权 DaemonSet 会执行的其他 ELF 二进制，可重复。
 - 做法是把目标 ELF 入口点前 247 字节改成反弹 shell stub（连接 `--lhost:--lport` 并发送 hostname 标签），特权 DaemonSet 下一次执行该二进制时以它的权限运行并连回；管理端照常显示会话和 `[PRIVILEGED]` 标记，支持 `list` / `target` / `exec` / `unhook`。
 - 三个写后端都可用，不依赖 AF_ALG（原项目用 Copy Fail，本机 algif_aead 被禁时可以走 dirtywrap / dirtyfrag）。
