@@ -1639,39 +1639,62 @@ static uint16_t port_to_be(int port)
 /* Commands                                                            */
 /* ------------------------------------------------------------------ */
 
+static void print_k8s_targets(void)
+{
+    printf("k8s daemonset targets: ");
+    int cnt = 0;
+    for (int i = 0; k8s_default_targets[i]; i++) {
+        if (access(k8s_default_targets[i], R_OK) == 0) {
+            printf("%s%s", cnt ? ", " : "", k8s_default_targets[i]);
+            cnt++;
+        }
+    }
+    if (!cnt) printf("none (ipset/nft/xtables-* not found)");
+    printf("\n");
+}
+
 static void probe_environment(void)
 {
     int sa = (access("/var/run/secrets/kubernetes.io/serviceaccount/token", R_OK) == 0);
     const char *kh = getenv("KUBERNETES_SERVICE_HOST");
     const char *kp = getenv("KUBERNETES_SERVICE_PORT");
-    char ns[64] = "";
-    FILE *f = fopen("/var/run/secrets/kubernetes.io/serviceaccount/namespace", "r");
-    if (f) {
-        if (fgets(ns, sizeof(ns), f)) {
-            char *nl = strchr(ns, '\n');
-            if (nl) *nl = 0;
-        }
-        fclose(f);
-    }
     if (sa || (kh && *kh)) {
+        char ns[64] = "";
+        FILE *f = fopen("/var/run/secrets/kubernetes.io/serviceaccount/namespace", "r");
+        if (f) {
+            if (fgets(ns, sizeof(ns), f)) {
+                char *nl = strchr(ns, '\n');
+                if (nl) *nl = 0;
+            }
+            fclose(f);
+        }
         printf("environment          : kubernetes pod");
         if (ns[0]) printf(" (namespace=%s)", ns);
         if (sa) printf(" serviceaccount=present");
         if (kh && *kh) printf(" apiserver=%s:%s", kh, kp ? kp : "?");
         printf("\n");
-        printf("k8s daemonset targets: ");
-        int cnt = 0;
-        for (int i = 0; k8s_default_targets[i]; i++) {
-            if (access(k8s_default_targets[i], R_OK) == 0) {
-                printf("%s%s", cnt ? ", " : "", k8s_default_targets[i]);
-                cnt++;
-            }
-        }
-        if (!cnt) printf("none (ipset/nft/xtables-* not found)");
-        printf("\n");
+        print_k8s_targets();
         printf("k8s hint             : pcx k8s --backend dirtywrap   (lhost/lport auto-detected)\n");
+        return;
+    }
+    /* node-level detection (running on a Kubernetes node rather than inside a pod) */
+    int kubelet = (access("/usr/bin/kubelet", X_OK) == 0 || access("/usr/local/bin/kubelet", X_OK) == 0);
+    int kconf = (access("/etc/kubernetes/kubelet.conf", R_OK) == 0);
+    int kvar = (access("/var/lib/kubelet/config.yaml", R_OK) == 0);
+    int kman = (access("/etc/kubernetes/manifests", F_OK) == 0);
+    int kadmin = (access("/etc/kubernetes/admin.conf", R_OK) == 0);
+    if (kubelet || kconf || kvar || kman || kadmin) {
+        printf("environment          : kubernetes node%s [", (kman || kadmin) ? " (control-plane)" : "");
+        int first = 1;
+        if (kubelet) { printf("kubelet"); first = 0; }
+        if (kconf) { printf("%skubelet.conf", first ? "" : ", "); first = 0; }
+        if (kvar) { printf("%s/var/lib/kubelet/config.yaml", first ? "" : ", "); first = 0; }
+        if (kman) { printf("%sstatic-pod-manifests", first ? "" : ", "); first = 0; }
+        if (kadmin) { printf("%sadmin.conf", first ? "" : ", "); first = 0; }
+        printf("]\n");
+        print_k8s_targets();
     } else {
-        printf("environment          : not kubernetes (no serviceaccount env/files)\n");
+        printf("environment          : not kubernetes (no serviceaccount env/files, no kubelet)\n");
     }
 }
 
