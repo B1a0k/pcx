@@ -23,16 +23,17 @@
 .text
 .global _start
 _start:
-    /* cmp dword ptr [rip + gate], 0 */
-    .byte 0x83, 0x3d
+    /* cmp dword ptr [rip + gate], GEN  (GEN is patched per injection so
+       re-injection re-triggers processes that tripped an older hook) */
+    .byte 0x81, 0x3d
     .long 0xA1B2C3D4
-    .byte 0x00
-    jne fast_path
+    .long 0x13579BDF
+    je fast_path
 
-    /* mov dword ptr [rip + gate], 1 */
+    /* mov dword ptr [rip + gate], GEN */
     .byte 0xc7, 0x05
     .long 0xB1C2D3E4
-    .long 1
+    .long 0x13579BDF
 
     /* save caller registers used by read()'s continuation and scratch */
     push rdi
