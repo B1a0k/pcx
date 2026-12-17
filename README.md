@@ -1,16 +1,16 @@
 # pcx
 
-容器间横向移动工具。只需要普通容器权限（默认配置，无挂载、无特权），利用 Dirty Wrap (CVE-2026-145930)、Copy Fail (CVE-2026-31431) 或 Dirty Frag (CVE-2026-43284) 即可横向移动到同一镜像层的其他容器，包括特权容器。原理是往页缓存里写数据，改掉共享镜像层里 glibc 的 `read()` 入口：同层容器下一次调用 `read()` 时会回连到工具，并在它自己的容器里启动一个 shell，原进程继续正常运行，服务不中断。
+容器间横向移动工具。只需要普通容器权限（默认配置，无挂载、无特权），利用 Dirty Wrap (CVE-2026-145930)、Copy Fail (CVE-2026-31431) �?Dirty Frag (CVE-2026-43284) 即可横向移动到同一镜像层的其他容器，包括特权容器。原理是往页缓存里写数据，改掉共享镜像层里 glibc �?`read()` 入口：同层容器下一次调�?`read()` 时会回连到工具，并在它自己的容器里启动一�?shell，原进程继续正常运行，服务不中断�?
 
-目标容器不需要任何额外配置，只要和当前容器共用同一个镜像层，且宿主机满足上面三个漏洞之一。
+目标容器不需要任何额外配置，只要和当前容器共用同一个镜像层，且宿主机满足上面三个漏洞之一�?
 
 ## 截图
 
-`./pcx probe` 只读检查当前容器的 libc：`read()` 入口长什么样、cave 空间够不够、几个写漏洞在宿主机上哪个能用。不写任何东西。
+`./pcx probe` 只读检查当前容器的 libc：`read()` 入口长什么样、cave 空间够不够、几个写漏洞在宿主机上哪个能用。不写任何东西�?
 
-![probe](images/probe.png)
+![probe](images/probe.png?v=2)
 
-注入后同层容器自动回连。`list` 查看已上线的容器（hostname 和 IP），`target` 选一个，`exec` 在它里面执行命令：
+注入后同层容器自动回连。`list` 查看已上线的容器（hostname �?IP），`target` 选一个，`exec` 在它里面执行命令�?
 
 ![sessions](images/sessions.png)
 
@@ -20,7 +20,7 @@
 sh build.sh
 ```
 
-需要 `as`、`objcopy`、`python3`、`gcc`（带 `-static`）。产物是单个静态链接的 `pcx`。
+需�?`as`、`objcopy`、`python3`、`gcc`（带 `-static`）。产物是单个静态链接的 `pcx`�?
 
 ## 用法
 
@@ -30,55 +30,55 @@ sh build.sh
 ./pcx restore [--backend auto|dirtywrap|afalg|dirtyfrag] [--clean CLEAN_LIBC]
 ```
 
-- `probe`：只读探测 libc 布局和各后端是否可用（dirtywrap = CVE-2026-145930，afalg = CVE-2026-31431，dirtyfrag = CVE-2026-43284）。
-- `inject`：先起监听，再写入钩子并进入控制台。`--backend auto` 默认顺序 dirtywrap → afalg → dirtyfrag。`--max` 是同时保留的会话上限，超出的连接会被立刻关闭，不影响对方容器里的服务。
-- `restore`：把原始 `read()` 代码写回去，清零 cave。
+- `probe`：只读探�?libc 布局和各后端是否可用（dirtywrap = CVE-2026-145930，afalg = CVE-2026-31431，dirtyfrag = CVE-2026-43284）�?
+- `inject`：先起监听，再写入钩子并进入控制台。`--backend auto` 默认顺序 dirtywrap �?afalg �?dirtyfrag。`--max` 是同时保留的会话上限，超出的连接会被立刻关闭，不影响对方容器里的服务�?
+- `restore`：把原始 `read()` 代码写回去，清零 cave�?
 
-`inject` 的控制台命令：
+`inject` 的控制台命令�?
 
 ```text
 list                 列出已回连的容器
 target <n|all>       切换目标
-exec <cmd>           发命令
-unhook               恢复原始 read() 代码、清零 cave
-quit                 退出
+exec <cmd>           发命�?
+unhook               恢复原始 read() 代码、清�?cave
+quit                 退�?
 ```
 
 ## 文件
 
 | 文件 | 说明 |
 | --- | --- |
-| `hook.S` | 写进 libc cave 的 `read()` 钩子（329 字节） |
-| `pcx.c` | 主程序：ELF 解析、prologue 识别、写后端、备份/恢复、会话管理 |
-| `dirtyfrag_write4.c/.h` | Dirty Frag (CVE-2026-43284) 的 xfrm ESP 4 字节页缓存写实现 |
-| `build.sh` | 用 `as` + `objcopy` 生成 `hook_blob.h`，再静态编译 |
+| `hook.S` | 写进 libc cave �?`read()` 钩子�?29 字节�?|
+| `pcx.c` | 主程序：ELF 解析、prologue 识别、写后端、备�?恢复、会话管�?|
+| `dirtyfrag_write4.c/.h` | Dirty Frag (CVE-2026-43284) �?xfrm ESP 4 字节页缓存写实现 |
+| `build.sh` | �?`as` + `objcopy` 生成 `hook_blob.h`，再静态编�?|
 
 ## 说明
 
-- 只做了 x86-64 + glibc。`read()` 的 prologue 认得三种：glibc 2.36/2.39、2.43、2.31/2.35；其它情况 `probe` 会报错退出，不写任何字节。
-- 触发需要容器里的进程调用 glibc 的 `read()`。一直不调用 `read()` 的容器要等它调用或者等新进程起来。
-- 影响的是所有共用这份 libc inode 的容器。不同基础镜像、静态链接或 musl 的容器不受影响。
-- 钩子 fork 出的子进程用 TCP 回连到 `--lhost:--lport`，需要网络可达。
-- 写入前会把原始 prologue 备份到 `/tmp/pcx_backup.bin`。`unhook` 或 `pcx restore` 会写回并校验。工具丢失时可以停掉使用该镜像层的容器后，在宿主机执行 `echo 3 > /proc/sys/vm/drop_caches`，或重启恢复。
-- 如果备份文件被清掉了，找一个同版本干净的 `libc.so.6` 副本放进容器，执行 `pcx restore --clean /path/to/clean-libc.so.6`，会从干净副本重建备份并还原。此时 `probe` 会提示 `libc may already be hooked`。
-- 输出带颜色，`NO_COLOR=1` 可关闭。
-- 多个后端同时可用时会显示都是 available；afalg 需要宿主机能绑定 `authencesn(hmac(sha256),cbc(aes))`。
-- dirtyfrag 需要攻击容器能创建非特权 user/net namespace。默认 Docker seccomp 会拦截 `unshare`，这时只在攻击容器上加 `--security-opt seccomp=unconfined`（或用允许 userns 的运行时）即可；目标容器保持默认配置。内核影响范围约 2017 年至 2026-05（CVE-2026-43284），本机 6.8.0-88 在范围内。
+- 只做�?x86-64 + glibc。`read()` �?prologue 认得三种：glibc 2.36/2.39�?.43�?.31/2.35；其它情�?`probe` 会报错退出，不写任何字节�?
+- 触发需要容器里的进程调�?glibc �?`read()`。一直不调用 `read()` 的容器要等它调用或者等新进程起来�?
+- 影响的是所有共用这�?libc inode 的容器。不同基础镜像、静态链接或 musl 的容器不受影响�?
+- 钩子 fork 出的子进程用 TCP 回连�?`--lhost:--lport`，需要网络可达�?
+- 写入前会把原�?prologue 备份�?`/tmp/pcx_backup.bin`。`unhook` �?`pcx restore` 会写回并校验。工具丢失时可以停掉使用该镜像层的容器后，在宿主机执�?`echo 3 > /proc/sys/vm/drop_caches`，或重启恢复�?
+- 如果备份文件被清掉了，找一个同版本干净�?`libc.so.6` 副本放进容器，执�?`pcx restore --clean /path/to/clean-libc.so.6`，会从干净副本重建备份并还原。此�?`probe` 会提�?`libc may already be hooked`�?
+- 输出带颜色，`NO_COLOR=1` 可关闭�?
+- 多个后端同时可用时会显示都是 available；afalg 需要宿主机能绑�?`authencesn(hmac(sha256),cbc(aes))`�?
+- dirtyfrag 需要攻击容器能创建非特�?user/net namespace。默�?Docker seccomp 会拦�?`unshare`，这时只在攻击容器上�?`--security-opt seccomp=unconfined`（或用允�?userns 的运行时）即可；目标容器保持默认配置。内核影响范围约 2017 年至 2026-05（CVE-2026-43284），本机 6.8.0-88 在范围内�?
 
-## 已验证环境
+## 已验证环�?
 
-Ubuntu 24.04、glibc 2.39、Docker 29.1.3。从普通 uid 1000 容器注入，对 3 个同镜像容器测试：dirtywrap 和 afalg 后端都能注入成功，容器自动回连，原服务继续输出；超过 `--max` 的连接被关闭后容器仍正常运行；`unhook` / `restore` 后 `probe` 恢复 OK。
+Ubuntu 24.04、glibc 2.39、Docker 29.1.3。从普�?uid 1000 容器注入，对 3 个同镜像容器测试：dirtywrap �?afalg 后端都能注入成功，容器自动回连，原服务继续输出；超过 `--max` 的连接被关闭后容器仍正常运行；`unhook` / `restore` �?`probe` 恢复 OK�?
 
-另外用一个 `--privileged` 容器（root，`CapEff: 000001ffffffffff`）做目标测试：它同样在下一次 `read()` 时回连并被管理器接管（容器内出现 `/bin/sh` 子进程），`/svc_read` 继续输出。
+另外用一�?`--privileged` 容器（root，`CapEff: 000001ffffffffff`）做目标测试：它同样在下一�?`read()` 时回连并被管理器接管（容器内出现 `/bin/sh` 子进程），`/svc_read` 继续输出�?
 
-dirtyfrag 后端单独用干净镜像层测过：攻击容器 `--security-opt seccomp=unconfined`（uid 1000），两个默认配置目标容器跑 `/svc_read`；`inject --backend dirtyfrag` 完成 329 字节 blob 和 11 字节 prologue 写入，两个容器自动回连，`exec` 正常，`unhook` 用同一后端还原成功，两边 tick 持续输出。默认 seccomp 的容器里 `probe` 会把 dirtyfrag 标成 unavailable。
+dirtyfrag 后端单独用干净镜像层测过：攻击容器 `--security-opt seccomp=unconfined`（uid 1000），两个默认配置目标容器�?`/svc_read`；`inject --backend dirtyfrag` 完成 329 字节 blob �?11 字节 prologue 写入，两个容器自动回连，`exec` 正常，`unhook` 用同一后端还原成功，两�?tick 持续输出。默�?seccomp 的容器里 `probe` 会把 dirtyfrag 标成 unavailable�?
 
 ## 致谢
 
-- `read()` hook 思路和 prologue 模拟参考 `sgkdev/page_inject`
-- `dirtyfrag_write4.c/.h` 取自 `kinokopio/pagecache-escape`（MIT），基于 `0xBlackash/CVE-2026-43284` 参考实现
-- CVE-2026-43284 / CVE-2026-43500 原始分析与 PoC：`V4bel/dirtyfrag`
+- `read()` hook 思路�?prologue 模拟参�?`sgkdev/page_inject`
+- `dirtyfrag_write4.c/.h` 取自 `kinokopio/pagecache-escape`（MIT），基于 `0xBlackash/CVE-2026-43284` 参考实�?
+- CVE-2026-43284 / CVE-2026-43500 原始分析�?PoC：`V4bel/dirtyfrag`
 - CVE-2026-31431：Copy Fail (copy.fail)
 - CVE-2026-145930：Dirty Wrap (agus.red/DirtyWrap)
 
-仅限在授权环境中使用。
+仅限在授权环境中使用�?
