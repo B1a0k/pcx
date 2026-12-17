@@ -944,8 +944,9 @@ static int do_restore(const char *libc_override, const char *want_backend, int f
     uint8_t curp[16];
     if (pread_full(fd, curp, sizeof(curp), (off_t)b.read_foff) < 0) { close(fd); return -1; }
     if (memcmp(curp, b.orig_prologue, b.hook_len) == 0) {
-        fprintf(stderr, "[*] read() prologue already matches the backup (nothing to restore)\n");
+        fprintf(stderr, "[*] read() prologue already matches the backup (already restored); removing stale backup\n");
         close(fd);
+        unlink(g_backup_path);
         return 0;
     }
     if (curp[0] != 0xE9 && !force) {
@@ -970,7 +971,8 @@ static int do_restore(const char *libc_override, const char *want_backend, int f
         free(zeros);
     }
     close(fd);
-    if (verbose) fprintf(stderr, "[+] restore complete; backup kept at %s\n", g_backup_path);
+    unlink(g_backup_path);
+    if (verbose) fprintf(stderr, "[+] restore complete; backup removed\n");
     return 0;
 }
 
@@ -1350,8 +1352,7 @@ static int cmd_inject(int argc, char **argv)
     snprintf(g_write_path, sizeof(g_write_path), "%s", L.path);
 
     if (access(g_backup_path, F_OK) == 0) {
-        fprintf(stderr, "[-] backup %s already exists; restore the previous injection first\n", g_backup_path);
-        return 1;
+        fprintf(stderr, "[*] stale backup %s found (libc is clean); it will be overwritten\n", g_backup_path);
     }
 
     char myip[64] = {0};
