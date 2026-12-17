@@ -15,5 +15,5 @@ with open('hook_blob.h', 'w') as f:
     f.write('static const size_t hook_blob_len = %d;\n' % len(data))
 print('hook blob size:', len(data))
 PY
-gcc -O2 -static -Wall -Wextra -Wno-unused-result -o pcx pcx.c
+gcc -O2 -static -Wall -Wextra -Wno-unused-result -o pcx pcx.c dirtyfrag_write4.c
 ls -l pcx hook.bin
