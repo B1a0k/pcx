@@ -14,6 +14,10 @@
 
 ![sessions](images/sessions.png)
 
+管理端会自动读取每个会话的 Uid 和 CapEff，特权容器在日志和 list 里用红色 [PRIVILEGED] 标出：
+
+![privileged](images/privileged.png)
+
 ## 构建
 
 ```sh
