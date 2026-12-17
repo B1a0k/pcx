@@ -1668,7 +1668,7 @@ static void probe_environment(void)
             }
             fclose(f);
         }
-        printf("environment          : kubernetes pod");
+        printf("environment          : %s[POD]%s kubernetes pod", C_BOLD, C_RESET);
         if (ns[0]) printf(" (namespace=%s)", ns);
         if (sa) printf(" serviceaccount=present");
         if (kh && *kh) printf(" apiserver=%s:%s", kh, kp ? kp : "?");
@@ -1684,7 +1684,8 @@ static void probe_environment(void)
     int kman = (access("/etc/kubernetes/manifests", F_OK) == 0);
     int kadmin = (access("/etc/kubernetes/admin.conf", R_OK) == 0);
     if (kubelet || kconf || kvar || kman || kadmin) {
-        printf("environment          : kubernetes node%s [", (kman || kadmin) ? " (control-plane)" : "");
+        printf("environment          : %s[NODE]%s kubernetes node%s [", C_BOLD, C_YELLOW,
+               (kman || kadmin) ? " (control-plane)" : "");
         int first = 1;
         if (kubelet) { printf("kubelet"); first = 0; }
         if (kconf) { printf("%skubelet.conf", first ? "" : ", "); first = 0; }
@@ -1694,7 +1695,7 @@ static void probe_environment(void)
         printf("]\n");
         print_k8s_targets();
     } else {
-        printf("environment          : not kubernetes (no serviceaccount env/files, no kubelet)\n");
+        printf("environment          : [NONE] not kubernetes (no serviceaccount env/files, no kubelet)\n");
     }
 }
 
