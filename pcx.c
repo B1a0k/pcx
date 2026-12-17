@@ -1173,6 +1173,18 @@ static void handle_console_line(char *line, const char *libc_opt, const char *ba
     }
 }
 
+static int g_prompt_shown = 0;
+
+/* Async session output must not be glued onto the end of "pcx> " */
+static void prompt_interrupt(void)
+{
+    if (g_prompt_shown) {
+        fputc('\n', stderr);
+        fflush(stderr);
+        g_prompt_shown = 0;
+    }
+}
+
 static int run_manager(int lfd, int max_sess, const char *libc_opt, const char *backend_opt)
 {
     int watch_stdin = 1;
@@ -1181,13 +1193,7 @@ static int run_manager(int lfd, int max_sess, const char *libc_opt, const char *
     int need_prompt = 1;
     int do_quit = 0;
     while (!do_quit) {
-        if (watch_stdin && need_prompt) {
-            /* End the prompt with a newline: piped / agent-shell transports
-             * often flush line-wise, otherwise the prompt stalls until Enter. */
-            fprintf(stderr, "pcx> \n");
-            fflush(stderr);
-            need_prompt = 0;
-        }
+        int want_prompt = watch_stdin && need_prompt && !g_prompt_shown;
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(lfd, &rfds);
@@ -1197,23 +1203,38 @@ static int run_manager(int lfd, int max_sess, const char *libc_opt, const char *
             FD_SET(g_sess[i].fd, &rfds);
             if (g_sess[i].fd > maxfd) maxfd = g_sess[i].fd;
         }
-        int r = select(maxfd + 1, &rfds, NULL, NULL, NULL);
+        /* After async output, wait a short quiet period before drawing the
+           prompt so lines do not get interleaved with repeated prompts. */
+        struct timeval tv = { 0, 50000 };
+        int r = select(maxfd + 1, &rfds, NULL, NULL, want_prompt ? &tv : NULL);
         if (r < 0) { if (errno == EINTR) continue; perror("select"); break; }
+        if (r == 0) {
+            if (want_prompt) {
+                fprintf(stderr, "pcx> ");
+                fflush(stderr);
+                g_prompt_shown = 1;
+                need_prompt = 0;
+            }
+            continue;
+        }
 
         for (int i = 0; i < g_nsess; i++) {
             if (FD_ISSET(g_sess[i].fd, &rfds)) {
                 char buf[2048];
                 ssize_t n = recv(g_sess[i].fd, buf, sizeof(buf) - 1, 0);
+                prompt_interrupt();
                 if (n <= 0) {
                     fprintf(stderr, "[*] session closed: %s\n", g_sess[i].label);
                     close(g_sess[i].fd);
                     g_sess[i] = g_sess[--g_nsess];
                     if (g_target >= g_nsess) g_target = -1;
+                    need_prompt = 1;
                     i--;
                     continue;
                 }
                 buf[n] = 0;
                 sess_feed(&g_sess[i], buf, (size_t)n);
+                need_prompt = 1;
             }
         }
 
@@ -1222,6 +1243,8 @@ static int run_manager(int lfd, int max_sess, const char *libc_opt, const char *
             socklen_t pl = sizeof(peer);
             int fd = accept(lfd, (struct sockaddr *)&peer, &pl);
             if (fd < 0) continue;
+            prompt_interrupt();
+            need_prompt = 1;
             struct timeval tv = { 3, 0 };
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             char label[65];
@@ -1270,6 +1293,7 @@ static int run_manager(int lfd, int max_sess, const char *libc_opt, const char *
             if (n <= 0) {
                 watch_stdin = 0;
             } else {
+                g_prompt_shown = 0; /* terminal echoed the newline (or pipe input) */
                 inlen += (size_t)n;
                 inbuf[inlen] = 0;
                 char *p = inbuf;
