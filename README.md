@@ -63,7 +63,15 @@ quit                 退出（退出前自动还原 read() 代码）
 
 ## 说明
 
-- 只做了 x86-64 + glibc。`read()` 的 prologue 认得三种：glibc 2.36/2.39、2.43、2.31/2.35；其它情况 `probe` 会报错退出，不写任何字节。
+- 只做了 x86-64 + glibc。`read()` 的 prologue 目前认得这些形式：
+  - `cmpl $0, __libc_multiple_threads(%rip)`（glibc 2.17 / 2.23）
+  - `lea; mov; test` 读 `__libc_multiple_threads`（glibc 2.27）
+  - `mov eax, fs:[...]`（glibc 2.31 / 2.35）
+  - `cmpb $0, __libc_single_threaded(%rip)`（glibc 2.36 / 2.39）
+  - `sub rsp; movsxd; xor ...` 薄封装（glibc 2.41）
+  - `push rbp; movsxd; xor ...`（glibc 2.43）
+  - `push rbp; movsxd; mov rbp,rsp; sub rsp; mov r10, fs; mov eax, [r10+..]`（glibc 2.43+ / Arch）
+  其它情况 `probe` 会报错退出，不写任何字节。
 - 触发需要容器里的进程调用 glibc 的 `read()`。一直不调用 `read()` 的容器要等它调用或者等新进程起来。
 - 影响的是所有共用这份 libc inode 的容器。不同基础镜像、静态链接或 musl 的容器不受影响。
 - 钩子 fork 出的子进程用 TCP 回连到 `--lhost:--lport`，需要网络可达。
@@ -72,6 +80,28 @@ quit                 退出（退出前自动还原 read() 代码）
 - 输出带颜色，`NO_COLOR=1` 可关闭。
 - 多个后端同时可用时会显示都是 available；afalg 需要宿主机能绑定 `authencesn(hmac(sha256),cbc(aes))`。
 - dirtyfrag 需要攻击容器能创建非特权 user/net namespace。默认 Docker seccomp 会拦截 `unshare`，这时只在攻击容器上加 `--security-opt seccomp=unconfined`（或用允许 userns 的运行时）即可；目标容器保持默认配置。内核影响范围约 2017 年至 2026-05（CVE-2026-43284），本机 6.8.0-88 在范围内。
+
+## 基础镜像兼容性
+
+用 Docker Hub 官方镜像的实际 rootfs 导入后，以 uid 1000 运行 `pcx probe` / `pcx inject --backend dirtywrap` 实测：
+
+| 镜像 | glibc | 结果 |
+| --- | --- | --- |
+| ubuntu:16.04 | 2.23 | probe / inject OK |
+| ubuntu:18.04 | 2.27 | probe / inject OK |
+| ubuntu:20.04 | 2.31 | probe / inject OK |
+| ubuntu:22.04 | 2.35 | probe / inject OK |
+| ubuntu:24.04 | 2.39 | probe / inject OK |
+| debian:12 (bookworm) | 2.36 | probe / inject OK |
+| debian:13 (trixie) | 2.41 | probe / inject OK |
+| centos:7 | 2.17 | probe / inject OK |
+| rockylinux:9 | 2.34 | probe / inject OK |
+| fedora:43 | 2.43 风格 prologue | probe / inject OK |
+| archlinux:latest | 2.43+ 风格 prologue | probe / inject OK |
+| fedora:42 | — | 不支持：libc text cave 只有 208 字节，放不下 364 字节 hook（需要 ld.so 第二段方案） |
+| alpine:3.20 | musl | 不支持：没有 glibc / `libc.so.6` |
+
+所有 probe/inject OK 的镜像都验证了：注入后同层容器自动回连、`quit` 自动还原、还原后 `probe` 重新 OK。测试镜像均已清理，没有改动宿主机上的正常容器。
 
 ## 已验证环境
 
