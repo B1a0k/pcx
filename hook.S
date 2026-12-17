@@ -150,9 +150,10 @@ exit_child:
     syscall
 
 fast_path:
-    /* 8-byte prologue emulation slot (builder overwrites for TLS/PUSH_RBP) */
+    /* 20-byte prologue emulation slot (builder fills per prologue kind) */
     .byte 0x80, 0x3d
     .long 0xC1D2E3F4
-    .byte 0x00, 0x90
+    .byte 0x00
+    .fill 33, 1, 0x90
     .byte 0xE9
     .long 0xD1E2F3A4
